@@ -64,64 +64,51 @@ These come straight from `sql/02_queries.sql` on the default load.
 
 ### How it works
 
-1. **Clues built without peeking** (`features.py`). It goes through the games in kickoff order. For each game it writes down both teams' current ratings first, and only after that does it update them with the result. So a game's own score can never sneak into its own prediction, and `tests/test_features.py` proves it by changing a result and checking that game's clues stay the same while the next game's change.
+1. **Build clues for each game** (`features.py`). Games are processed in kickoff order, and each game's clues are saved *before* its result is used, so a game can never see its own score. `tests/test_features.py` checks this.
+2. **Predict each team's points** (`model.py`). A ridge regression turns the clues into a projected score for both teams.
+3. **Turn the score into probabilities.** The real margin is treated as a bell curve around the projected margin (about 12.9 points wide). That one curve gives the win chance, the cover chance at any spread and the over chance at any total.
 
-   What it tracks for each team: points scored and allowed, offensive and defensive EPA per play (weighted toward recent games, about an 8 game memory), and an Elo rating that moves more for bigger wins. Every rating gets pulled 40% back toward average at the start of each season since rosters change. Each starting QB gets his own rating too: EPA per dropback, weighted toward recent games and assumed to be backup level until he's played enough.
+The clues it uses:
 
-   In version 2 I added the stuff you'd actually look at before betting:
-   - **Run and pass matchups.** Separate ratings for each team's run game and pass game on both sides of the ball. A run-heavy team going against a defense that gives up a lot on the ground gets a higher rush matchup, and a good QB going against a bad pass defense gets a higher QB vs pass defense score.
-   - **Pass protection vs pass rush.** Sacks allowed per dropback against the other team's sacks per dropback.
-   - **Injuries.** For every player listed Out, Doubtful or Questionable, how much he usually plays (last 8 games before this week) times how likely he is to sit (1.0 / 0.8 / 0.25), added up for the offense and the defense. Missing two full-time offensive starters is about 2.0. QBs are handled by the QB rating instead.
-   - **Weather.** Wind speed and a cold game flag for outdoor games, plus a dome flag. nflverse only fills in weather after a game is played, so it helps the model learn from old games but it's blank for upcoming ones.
+- **Team ratings:** points scored and allowed, offensive and defensive EPA per play (recent games count more) and an Elo rating. Ratings get pulled 40% back toward average each offseason.
+- **Starting QB rating:** EPA per dropback, assumed backup level until he's played enough.
+- **Matchups:** each team's run and pass game against the other team's run and pass defense, plus pass protection vs pass rush.
+- **Injuries:** players listed Out, Doubtful or Questionable, weighted by how much they play and how many of their team's yards they get.
+- **Other stuff:** home field, rest days, division games and weather.
 
-   Version 3 fixed the biggest weakness with injuries:
-   - **Injuries weighted by production.** Snap counts treat a star like any other starter, so the model also adds up each missing player's usual share of his team's yards from scrimmage (rushing + receiving, last 8 games) times the same status weight. A running back with 39% of his offense's yards counts as 0.39, a blocking tight end counts as about zero.
-   - **Late news overrides.** The official injury report can be a few days old. `python model.py --out "DET:Jahmyr Gibbs"` treats a player as out for the upcoming week (and `--playing` does the opposite). It only applies to that run, nothing in the database changes.
+If someone gets ruled out after the injury report, `python model.py --out "DET:Jahmyr Gibbs"` treats him as out for that run (`--playing` does the opposite).
 
-   I thought about adding defensive scheme (man vs zone coverage) but left it out since nflverse's coverage data stops at 2025, so it can't tell you anything about this season's defenses.
-2. **Score model** (`model.py`). A ridge regression predicts "how many points does this team score" from everything above, plus Elo difference, home field, rest and division games. Each game gets predicted from both sides, so you get a projected score for each team.
-3. **Probabilities.** The real margin is treated like a bell curve around the projected margin, and how wide the curve is (about 12.9 points) comes from how far off the model usually is. That one curve prices everything: win chance, cover chance at any spread, and over chance at any total.
+What the model learned:
 
-What the model learned (from the version trained on every finished game):
-
-- **The starting QB matters most.** One standard deviation of QB rating is worth about 1.9 points, more than any team rating.
-- **Injuries matter on both sides of the ball.** A banged up defense on the other side adds points, a banged up offense costs points.
-- **Even star skill players are worth less than you'd think.** Losing a player who gets all of an offense's yards costs about 1.6 points, so a star running back with 39% of the yards is worth around 0.6 points. When Jahmyr Gibbs got ruled out in week 14 of 2026 the line moved half a point, which is about what the model says it should.
-- **Wind lowers scoring** in outdoor games.
-- The run and pass ratings overlap a lot (good teams are usually good at both), so their weights don't mean much on their own. What matters is their combined effect, which is measured below.
-- **Home field is worth about 1.8 points**, less than the classic "3 points".
-- Each extra day of rest over the other team is worth about 0.2 points, and division games score a little lower.
+- **The starting QB matters most.** One standard deviation of QB rating is worth about 1.9 points.
+- **Home field is worth about 1.8 points**, less than the usual "3 points".
+- **Star skill players are worth less than you'd think.** A running back with 39% of his team's yards is worth about 0.6 points.
+- Each extra day of rest is worth about 0.2 points, and wind lowers scoring.
 
 ### How it's tested
 
-Each season is predicted by a model trained only on the seasons before it (2018 gets predicted from 2016-17, and so on). That's how it works in real life, you never get to train on the future. The first season loaded is only used to warm up the ratings. Every prediction for a finished game in `game_predictions` is from a model that never saw that season.
+Each season is predicted by a model trained only on the seasons before it, just like real life where you can't train on the future.
 
 ### Report card (2018-2026, 2,434 games)
 
 | | My model | Vegas closing line |
 | --- | --- | --- |
 | Average miss on final margin | 10.06 pts | **9.79 pts** |
-| Brier score (win probability, lower is better) | 0.217 | **0.210** |
+| Brier score (lower is better) | 0.217 | **0.210** |
 | Winners picked | 65.6% | **66.5%** |
 
-What each version added, on the exact same games:
+Vegas wins on every number, which makes sense since the closing line already has all the news and a lot of professional money behind it. Each version of my model got a little closer:
 
-| | v1: team ratings + QB | v2: + matchups, injuries by snaps, weather | v3: + injuries by production |
+| | v1: team ratings + QB | v2: + matchups, injuries, weather | v3: + injuries by production |
 | --- | --- | --- | --- |
 | Winners picked | 64.9% | 65.5% | **65.6%** |
-| Average miss on final margin | 10.07 | **10.06** | **10.06** |
-| Against the spread, all games | 48.7% | **49.5%** | 49.4% |
 | Against the spread, 3+ point edges | 51.0% (570 bets) | 51.9% (593 bets) | **52.1%** (602 bets) |
 
-Version 2 moved every number the right way, just not by much. Version 3 barely changed anything overall: big injuries to skill players don't happen that often, and when they do the effect is smaller than you'd think (see above). I kept it because it's the right way to measure an injury and the late news override makes the model actually usable on game day.
-
-Vegas beat my model on margin error every single season. That's expected since closing lines already include injuries, weather, news and a lot of professional money. Adding the QB rating closed some of the gap (winners picked went from 63.8% to 64.9%) and versions 2 and 3 closed a little more, up to 65.6%.
-
-**Calibration is good from 50% up** (games the model gave 60-70% won 65.8% of the time). Between 30% and 50% it leans a little too far toward the home team.
+The win chances are reliable from 50% up (games it gave 60-70% won 65.8% of the time).
 
 ### Would betting it have made money?
 
-Flat 1 unit bets at closing prices, only betting when the model disagrees with the line by at least the threshold:
+Flat 1 unit bets at closing prices, only when the model disagrees with the line by at least the threshold:
 
 | Market | Threshold | Bets | Win % | ROI |
 | --- | --- | --- | --- | --- |
@@ -131,9 +118,7 @@ Flat 1 unit bets at closing prices, only betting when the model disagrees with t
 | Total | 4+ points | 343 | 51.2% | -1.4% |
 | Moneyline | EV > 5% | 1,478 | 35.5% | -7.6% |
 
-You need 52.4% to break even at -110. The two spread rows that show a profit (3+ and 4+ point edges) are both within one standard error of break even (the 3+ row only made money because some closing prices were better than -110), and they're the best of 14 rows I tested, which is exactly how backtests fool people. I'm treating them as something to keep an eye on in future seasons, not a strategy. The full table is in `python model.py` and the dashboard.
-
-Since Vegas beats the model on its own, the dashboard and API **blend** the model's probability with the market's (30% model by default) before working out expected value, and bet sizes are a quarter of Kelly, capped at 3% of your bankroll.
+You need 52.4% to break even at -110. The spread rows that made money are close enough to break even that they could be luck, so I'm tracking them, not treating them as a strategy. Because Vegas is more accurate, the dashboard blends the model with the market (30% model) and keeps bet sizes small (quarter Kelly, max 3% of your bankroll).
 
 ## Dashboard
 
@@ -141,38 +126,28 @@ Since Vegas beats the model on its own, the dashboard and API **blend** the mode
 streamlit run dashboard.py
 ```
 
-- **This week**: projected scores, model vs Vegas win chances, spread and total edges, and the games where the model disagrees with Vegas the most.
-- **Price a bet**: pick a game, market and side, then type in the line and odds your sportsbook has. It shows the win chance, break even, expected profit per $100 and a suggested bet size for your bankroll.
-- **Track record**: the report card above, a calibration chart, and a running profit chart for any spread edge.
+- **This week:** projected scores, win chances and the games where the model disagrees with Vegas the most
+- **Price a bet:** type in your sportsbook's line and odds to get the win chance, expected profit and a bet size
+- **Track record:** the report card, a calibration chart and a running profit chart
 
-In the sidebar you can set your bankroll, how much to trust the model vs Vegas, the Kelly fraction, and how big an edge has to be to get flagged.
-
-**This is for research and fun.** Sports betting is only legal in some places and in some forms, so check the rules where you live, and don't bet money you can't afford to lose.
+**This is for research and fun.** Sports betting is only legal in some places, so check your local rules and don't bet money you can't afford to lose.
 
 ## Getting started
 
-You need Python 3.10+ and Docker (or any PostgreSQL 14+ you can connect to).
+You need Python 3.10+ and Docker (or any PostgreSQL 14+).
 
 ```bash
 docker compose up -d                      # start Postgres on localhost:5432
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-python ingest.py                          # makes the tables and loads 2015-2026
+python ingest.py                          # make the tables and load 2015-2026
 python model.py                           # backtest, save predictions, print the report card
 psql "postgresql://nfl:nfl@localhost:5432/nfl" -f sql/02_queries.sql
 streamlit run dashboard.py                # open the dashboard
 ```
 
-**Every week** (new results, new lines, updated starting QBs): rerun `python ingest.py --seasons 2026 && python model.py`. Both are safe to rerun. Lines move all week so check again close to kickoff.
-
-**Game day news:** if someone gets ruled out (or cleared) after the official injury report, add it for that run: `python model.py --out "DET:Jahmyr Gibbs" --playing "CHI:D'Andre Swift"`. Use the team abbreviation and the player's name, and repeat the flag for more players.
-
-Upgrading an older database: just rerun `ingest.py`. It adds the new columns (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`) and the new tables.
-
-To use a different database, set `DATABASE_URL` (or pass `--dsn`).
-
-Running `ingest.py` again is safe, rows get upserted so nothing gets duplicated.
+Every week, run `python ingest.py --seasons 2026 && python model.py` to get new results, lines and starting QBs. Both are safe to rerun. To use a different database, set `DATABASE_URL`.
 
 ## API
 
@@ -180,39 +155,34 @@ Running `ingest.py` again is safe, rows get upserted so nothing gets duplicated.
 uvicorn api:app --reload
 ```
 
-Go to http://127.0.0.1:8000/docs to try everything out in the browser.
+Go to http://127.0.0.1:8000/docs to try everything in the browser.
 
 | Endpoint | What it does |
 | --- | --- |
 | `GET /health` | Checks the database connection |
 | `GET /players?q=mahomes` | Search players by name |
-| `GET /players/{player_id}/seasons` | Regular season totals for each season |
-| `GET /teams/{abbr}/seasons` | Record, scoring and against-the-spread results each season |
+| `GET /players/{player_id}/seasons` | A player's regular season totals |
+| `GET /teams/{abbr}/seasons` | A team's record, scoring and against-the-spread results |
 | `GET /leaders/passing?season=2023` | Best passers by EPA per attempt |
-| `GET /predictions?season=2026&week=14` | Projected scores, win chances, Vegas lines and edges (leave both out for the next week) |
-| `GET /bets/evaluate?game_id=...&market=spread&side=home&odds=-110&bankroll=500` | Win chance, break even, expected value and suggested bet size for one bet. Optional `line`, `model_weight`, `kelly` |
-| `GET /model/backtest` | Model vs Vegas accuracy each season, and betting results by edge |
-
-Every SQL parameter is bound, nothing ever gets string-formatted into a query.
+| `GET /predictions?season=2026&week=14` | Projected scores, win chances and Vegas lines |
+| `GET /bets/evaluate?game_id=...&market=spread&side=home&odds=-110&bankroll=500` | Win chance, expected value and bet size for one bet |
+| `GET /model/backtest` | Model vs Vegas results |
 
 ## Tests
 
 ```bash
-pytest                       # unit tests always run, API tests run if there's a loaded database
+pytest       # API tests only run if there's a loaded database
 ```
 
-- `tests/test_ingest.py` checks the loader's helper functions (season parsing, blanks turning into NULL, no duplicate players) without needing a database or internet.
-- `tests/test_features.py` checks the clue builder. The big ones: changing a game's result never changes that game's own clues, the injury factors only use snap counts and yards from earlier weeks, and a star counts for more than a role player when injuries are weighted by production.
-- `tests/test_betting.py` checks the odds math (-110 breaks even at 52.4%, no-vig probabilities add up to 1, Kelly is zero when there's no edge and never goes over its cap).
-- `tests/test_api.py` hits every endpoint against the real database and checks stuff like "wins + losses + ties = 17", "projected margin = home minus away", "a bet is never more than 3% of the bankroll", and that a late news override actually reaches the model.
+- `test_ingest.py`: the loader's helper functions
+- `test_features.py`: a game's own result never leaks into its clues
+- `test_betting.py`: the odds and bet sizing math
+- `test_api.py`: every endpoint against the real database
 
-CI runs all of them on every push.
+GitHub Actions runs them all on every push.
 
 ## What I'd add next
 
-- Track closing line value: save the line when a bet gets flagged and compare it to the closing line. Beating the close over and over is the best early sign of a real edge.
-- Try gradient boosting or a Poisson score model against the ridge model, using the same backtest.
-- Load play-by-play data into its own table and write queries on top of it.
-- Hook Tableau or Power BI up to Postgres and build a dashboard from the queries.
-- Run `EXPLAIN ANALYZE` on the slower queries before and after adding indexes and write up what changed.
-- Swap `executemany` for `COPY` into a staging table and see how much faster loading gets.
+- Track closing line value (save the line when a bet gets flagged and compare it to where it closes)
+- Try gradient boosting or a Poisson model against the ridge model
+- Add player prop predictions using the player stats already in the database
